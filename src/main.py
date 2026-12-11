@@ -1,0 +1,354 @@
+import ctypes
+from pathlib import Path
+import json
+from queue import Empty, SimpleQueue
+import sys
+from threading import Thread
+import time
+import tkinter as tk
+from tkinter import ttk
+import webbrowser
+
+from cf20.ble import BluetoothWorker
+from cf20.settings import ACTIONS, MODE_NAMES, PHYSICAL_BUTTONS, Mode, read_profiles, save_profiles
+from cf20.settings_ui import SettingsWindow
+from cf20.paths import DRIVER, ROOT, VIGEM_RELEASE, driver_ready, driver_registered, register_driver
+from cf20.winmouse import Input
+
+
+MODE_HINT = {
+    Mode.VIVE: "转动手柄控制 Vive 指向，按键可在「设置」中分配。",
+    Mode.XBOX: "触摸板控制右摇杆，按键可在「设置」中分配。",
+    Mode.AIR: "转动手柄移动光标，方向和灵敏度可调。",
+    Mode.TOUCH: "滑动触摸板移动光标，方向和灵敏度可调。",
+}
+
+
+class ControllerWindow:
+    def __init__(self, root: tk.Tk, start_worker: bool = True):
+        self.root = root
+        self.events = SimpleQueue()
+        self.profiles = read_profiles()
+        self.worker = BluetoothWorker(self.events, self.profiles)
+        self.settings_window = None
+        self.last_report = None
+        self.previous_buttons = 0
+        self.recent_press = ""
+        self.start_worker = start_worker
+        self.devices = []
+        self.selection = []
+        self.link_state = "idle"
+        self.paused = False
+        self.driver_busy = False
+        self.closing = None
+        self.mode = tk.StringVar(value=Mode.VIVE)
+        self.show_all = tk.BooleanVar(value=False)
+        self.link_text = tk.StringVar(value="未连接")
+        self.output_text = tk.StringVar(value="等待手柄数据")
+        self.mode_hint = tk.StringVar(value=MODE_HINT[Mode.VIVE])
+        self.sample_text = tk.StringVar(value="等待输入")
+        self.driver_text = tk.StringVar()
+
+        self.root.title("CF20 控制器")
+        self.root.geometry("706x477")
+        self.root.minsize(660, 455)
+        self.root.configure(background="#edf2f8")
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.root.option_add("*Font", ("Microsoft YaHei UI", 10))
+        self.build()
+        self.update_driver()
+        self.update_controls()
+        if start_worker:
+            self.worker.start()
+            self.root.after(50, self.poll)
+
+    def build(self) -> None:
+        style = ttk.Style(self.root)
+        if "clam" in style.theme_names():
+            style.theme_use("clam")
+        style.configure("TFrame", background="#edf2f8")
+        style.configure("Card.TFrame", background="#ffffff")
+        style.configure("TLabel", background="#edf2f8", foreground="#18283c")
+        style.configure("Card.TLabel", background="#ffffff", foreground="#18283c")
+        style.configure("Muted.TLabel", background="#ffffff", foreground="#526279")
+        style.configure("TCheckbutton", background="#ffffff")
+        style.configure("Title.TLabel", font=("Microsoft YaHei UI", 22, "bold"), foreground="#142740")
+        style.configure("Section.TLabel", background="#ffffff", foreground="#162b42",
+                        font=("Microsoft YaHei UI", 10, "bold"))
+        style.configure("TButton", padding=(10, 5))
+        style.configure("Accent.TButton", background="#2563bc", foreground="white", padding=(12, 5))
+        style.map("Accent.TButton", background=[("disabled", "#cfd8e6"), ("active", "#1b529e")],
+                  foreground=[("disabled", "#435168")])
+        style.configure("Mode.Toolbutton", background="#f2f6fc", foreground="#20364e",
+                        padding=(12, 10), anchor="w")
+        style.map("Mode.Toolbutton", background=[("selected", "#dceafe"), ("active", "#e5edf8")],
+                  foreground=[("selected", "#0f4b95")])
+
+        page = ttk.Frame(self.root, padding=(20, 14))
+        page.pack(fill="both", expand=True)
+        page.columnconfigure(0, weight=1)
+
+        ttk.Label(page, text="CF20 控制器", style="Title.TLabel").grid(row=0, column=0, sticky="w")
+
+        connection = ttk.Frame(page, padding=(14, 11), style="Card.TFrame")
+        connection.grid(row=1, column=0, sticky="ew", pady=(9, 9))
+        connection.columnconfigure(0, weight=1)
+        ttk.Label(connection, text="蓝牙手柄", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Checkbutton(connection, text="显示其他 BLE 设备", variable=self.show_all,
+                        command=self.refresh_devices).grid(row=0, column=1, columnspan=3, sticky="e")
+        self.device_choice = ttk.Combobox(connection, state="readonly", width=35)
+        self.device_choice.grid(row=1, column=0, sticky="ew", padx=(0, 9), pady=(7, 5))
+        self.device_choice.bind("<<ComboboxSelected>>", lambda _: self.update_controls())
+        self.scan_button = ttk.Button(connection, text="扫描", command=lambda: self.worker.send("scan"))
+        self.scan_button.grid(row=1, column=1, padx=(0, 5))
+        self.connect_button = ttk.Button(connection, text="连接", style="Accent.TButton", command=self.connect)
+        self.connect_button.grid(row=1, column=2, padx=(0, 5))
+        self.disconnect_button = ttk.Button(connection, text="断开", command=lambda: self.worker.send("disconnect"))
+        self.disconnect_button.grid(row=1, column=3)
+        ttk.Label(connection, textvariable=self.link_text, style="Muted.TLabel", wraplength=600).grid(
+            row=2, column=0, columnspan=4, sticky="w",
+        )
+
+        modes = ttk.Frame(page, padding=(14, 10), style="Card.TFrame")
+        modes.grid(row=2, column=0, sticky="ew")
+        for column in range(2):
+            modes.columnconfigure(column, weight=1, uniform="modes")
+        ttk.Label(modes, text="输出模式", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        for index, (mode, name) in enumerate(MODE_NAMES.items()):
+            ttk.Radiobutton(
+                modes, value=mode, variable=self.mode, text=name,
+                command=self.switch, style="Mode.Toolbutton",
+            ).grid(row=1 + index // 2, column=index % 2, padx=(0, 5), pady=(5, 0), sticky="ew")
+
+        ttk.Label(modes, textvariable=self.mode_hint, style="Muted.TLabel", wraplength=600).grid(
+            row=3, column=0, columnspan=2, sticky="w", pady=(7, 0),
+        )
+        ttk.Label(modes, textvariable=self.output_text, style="Card.TLabel", wraplength=600).grid(
+            row=4, column=0, columnspan=2, sticky="w", pady=(3, 0),
+        )
+        ttk.Label(modes, textvariable=self.sample_text, style="Muted.TLabel", wraplength=600).grid(
+            row=5, column=0, columnspan=2, sticky="w", pady=(2, 0),
+        )
+
+        actions = ttk.Frame(page)
+        actions.grid(row=3, column=0, sticky="ew", pady=(9, 0))
+        self.center_button = ttk.Button(actions, text="回正", command=lambda: self.worker.send("recenter"))
+        self.center_button.pack(side="left", padx=(0, 5))
+        self.pause_button = ttk.Button(actions, text="暂停输出", command=self.pause)
+        self.pause_button.pack(side="left", padx=(0, 5))
+        ttk.Button(actions, text="设置", command=self.open_settings).pack(side="left", padx=(0, 5))
+        self.driver_button = ttk.Button(actions, command=self.change_driver)
+        self.driver_button.pack(side="left", padx=(0, 5))
+        ttk.Button(actions, text="获取 Xbox 驱动", command=lambda: webbrowser.open(VIGEM_RELEASE)).pack(side="right")
+        ttk.Label(page, textvariable=self.driver_text, wraplength=615).grid(
+            row=4, column=0, sticky="w", pady=(5, 0),
+        )
+
+    def connect(self) -> None:
+        index = self.device_choice.current()
+        if 0 <= index < len(self.selection):
+            self.worker.send("connect", self.selection[index].address)
+            self.link_state = "connecting"
+            self.update_controls()
+
+    def refresh_devices(self) -> None:
+        old_index = self.device_choice.current()
+        old = self.selection[old_index].address if 0 <= old_index < len(self.selection) else None
+        self.selection = [item for item in self.devices if item.recognized or self.show_all.get()]
+        self.device_choice.configure(values=[
+            f"{item.name}    {item.address}    {item.rssi} dBm" for item in self.selection
+        ])
+        if self.selection:
+            index = next((i for i, item in enumerate(self.selection) if item.address == old), 0)
+            self.device_choice.current(index)
+        else:
+            self.device_choice.set("")
+        self.update_controls()
+
+    def switch(self) -> None:
+        mode = Mode(self.mode.get())
+        self.mode_hint.set(MODE_HINT[mode])
+        self.recent_press = ""
+        self.update_sample(self.last_report)
+        self.worker.send("mode", mode)
+        self.update_controls()
+
+    def open_settings(self) -> None:
+        if self.settings_window is not None and self.settings_window.winfo_exists():
+            self.settings_window.lift()
+            self.settings_window.focus_set()
+            return
+        self.settings_window = SettingsWindow(self.root, self.profiles, Mode(self.mode.get()), self.apply_profiles)
+
+    def apply_profiles(self, profiles) -> None:
+        save_profiles(profiles)
+        self.profiles = dict(profiles)
+        self.worker.send("profiles", self.profiles)
+        self.recent_press = ""
+        self.update_sample(self.last_report)
+
+    def pause(self) -> None:
+        self.paused = not self.paused
+        self.pause_button.configure(text="恢复输出" if self.paused else "暂停输出")
+        self.worker.send("pause", self.paused)
+        self.update_controls()
+
+    def update_controls(self) -> None:
+        idle = self.link_state == "idle"
+        active = self.link_state == "connected"
+        self.scan_button.configure(state="normal" if idle else "disabled")
+        self.connect_button.configure(state="normal" if idle and self.device_choice.current() >= 0 else "disabled")
+        self.disconnect_button.configure(state="normal" if self.link_state in ("connecting", "connected", "scanning") else "disabled")
+        self.center_button.configure(state="normal" if active and not self.paused and self.mode.get() != Mode.XBOX else "disabled")
+
+    def update_driver(self) -> None:
+        registered = driver_registered()
+        self.driver_button.configure(
+            text="移除 Vive 登记" if registered else "登记 Vive 驱动",
+            state="disabled" if self.driver_busy or (not registered and not driver_ready()) else "normal",
+        )
+        if not driver_ready():
+            self.driver_text.set("没有找到随程序提供的 Vive 驱动 DLL。")
+        elif registered:
+            self.driver_text.set("Vive 驱动已登记")
+        else:
+            self.driver_text.set("首次使用 Vive 模式时，登记驱动后重启 SteamVR。")
+
+    def change_driver(self) -> None:
+        if self.driver_busy:
+            return
+        self.driver_busy = True
+        remove = driver_registered()
+        self.update_driver()
+
+        def run():
+            try:
+                result = register_driver(remove)
+            except Exception as error:
+                result = f"驱动登记操作失败。{error}"
+            self.events.put(("driver", result))
+
+        Thread(target=run, name="SteamVR driver registration", daemon=True).start()
+
+    def update_sample(self, report) -> None:
+        self.last_report = report
+        if report is None:
+            self.previous_buttons = 0
+            self.recent_press = ""
+            self.sample_text.set("等待输入")
+            return
+        mode = Mode(self.mode.get())
+        just_pressed = report.buttons & ~self.previous_buttons
+        self.previous_buttons = report.buttons
+        if just_pressed:
+            physical = "、".join(label for mask, _, label in PHYSICAL_BUTTONS if just_pressed & mask)
+            mapped = self.profiles[mode].active(just_pressed)
+            labels = "、".join(label for key, label in ACTIONS[mode].items() if key in mapped) or "停用"
+            self.recent_press = f"{physical} → {labels}"
+        held = "、".join(label for mask, _, label in PHYSICAL_BUTTONS if report.buttons & mask) or "无"
+        touch = f"{report.touch[0]}, {report.touch[1]}" if report.touch else "无"
+        attitude = "有效" if report.attitude else "等待"
+        current = f"按键  {held}    触摸  {touch}    姿态  {attitude}"
+        if self.recent_press:
+            current += f"\n最近按下  {self.recent_press}"
+        self.sample_text.set(current)
+
+    def poll(self) -> None:
+        for _ in range(64):
+            try:
+                key, value = self.events.get_nowait()
+            except Empty:
+                break
+            if key == "link":
+                self.link_state, status = value
+                self.link_text.set(status)
+                self.update_controls()
+            elif key == "output":
+                self.output_text.set(value)
+            elif key == "devices":
+                self.devices = value
+                self.refresh_devices()
+            elif key == "sample":
+                self.update_sample(value)
+            elif key == "driver":
+                self.driver_busy = False
+                self.update_driver()
+                self.driver_text.set(value)
+            elif key == "stopped":
+                self.root.destroy()
+                return
+        if self.closing and time.monotonic() >= self.closing:
+            self.root.destroy()
+            return
+        self.root.after(50, self.poll)
+
+    def close(self) -> None:
+        if not self.start_worker:
+            self.root.destroy()
+            return
+        if not self.closing:
+            self.link_text.set("正在释放控制器输出")
+            self.closing = time.monotonic() + 5.5
+            self.worker.send("close")
+
+
+def check_bundle(log: Path, ui: bool) -> None:
+    from bleak.backends.winrt.client import BleakClientWinRT
+    from bleak.backends.winrt.scanner import BleakScannerWinRT
+
+    library = ctypes.CDLL(str(ROOT / "third_party" / "vigem" / "ViGEmClient.dll"))
+    assert library.vigem_target_x360_update
+    assert ctypes.sizeof(Input) == 40
+    assert driver_ready(), f"Missing native driver under {DRIVER}"
+    if ui:
+        window = tk.Tk()
+        app = ControllerWindow(window, start_worker=False)
+        app.open_settings()
+        window.update_idletasks()
+        assert len(app.settings_window.fields) == 6
+        app.settings_window.destroy()
+        window.destroy()
+    log.write_text(json.dumps({
+        "python": sys.version.split()[0],
+        "bluetooth": [BleakClientWinRT.__name__, BleakScannerWinRT.__name__],
+        "vigem_client": "loaded",
+        "steamvr_driver": "present",
+        "ui": "rendered" if ui else "skipped",
+        "settings_panel": "rendered" if ui else "skipped",
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def main() -> None:
+    if len(sys.argv) == 3 and sys.argv[1] in ("--self-test", "--ui-test"):
+        path = Path(sys.argv[2])
+        try:
+            check_bundle(path, sys.argv[1] == "--ui-test")
+        except Exception as error:
+            path.write_text(f"{type(error).__name__}: {error}", encoding="utf-8")
+            raise
+        return
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateMutexW.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p)
+    kernel.CreateMutexW.restype = ctypes.c_void_p
+    kernel.CloseHandle.argtypes = (ctypes.c_void_p,)
+    instance = kernel.CreateMutexW(None, False, "Local\\CF20Controller.UserSession")
+    if instance and ctypes.get_last_error() == 183:
+        ctypes.windll.user32.MessageBoxW(0, "CF20 控制器已打开。", "CF20 控制器", 0x40)
+        kernel.CloseHandle(instance)
+        return
+    try:
+        try:
+            ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        except AttributeError:
+            pass
+        root = tk.Tk()
+        ControllerWindow(root)
+        root.mainloop()
+    finally:
+        if instance:
+            kernel.CloseHandle(instance)
+
+
+if __name__ == "__main__":
+    main()
