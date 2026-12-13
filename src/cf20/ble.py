@@ -1,6 +1,10 @@
 """One BLE session, independent of the selected output mode."""
 
 import asyncio
+import json
+import re
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from dataclasses import dataclass
 from queue import Empty, SimpleQueue
 from threading import Thread
@@ -8,6 +12,7 @@ import time
 
 from bleak import BleakClient, BleakScanner
 
+from .paths import APP_DATA
 from .outputs import OutputRouter
 from .settings import Mode, Profile
 from .protocol import NOTIFY, decode, is_cf20
@@ -17,8 +22,23 @@ from .protocol import NOTIFY, decode, is_cf20
 class Device:
     address: str
     name: str
-    rssi: int
+    rssi: int | None
     recognized: bool
+
+
+HISTORY = APP_DATA / "CF20Controller" / "controllers.json"
+
+
+def read_history():
+    try:
+        data = json.loads(HISTORY.read_text(encoding="utf-8-sig"))
+        if not isinstance(data, dict) or not isinstance(data.get("addresses"), list):
+            return True, []
+        addresses = [a.upper() for a in data["addresses"] if isinstance(a, str)
+                     and re.fullmatch(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", a)]
+        return data.get("enabled", True) is True, list(dict.fromkeys(addresses))
+    except (ValueError, OSError):
+        return True, []
 
 
 class BluetoothWorker:
@@ -27,6 +47,11 @@ class BluetoothWorker:
         self.commands = SimpleQueue()
         self.router = OutputRouter(lambda text: self.emit("output", text), profiles)
         self.found = {}
+        self.auto, self.known = read_history()
+        self.search = None
+        self.suspended = False
+        self.retry_at = 0.0
+        self.pending_address = None
         self.running = False
         self.job: asyncio.Task | None = None
         self.token = None
@@ -63,6 +88,8 @@ class BluetoothWorker:
                     command, argument = self.commands.get_nowait()
                 except Empty:
                     break
+                if command in ("scan", "connect", "disconnect", "close", "auto"):
+                    await self.stop_search()
                 self.dispatch(command, argument)
                 if not self.running:
                     break
@@ -70,6 +97,7 @@ class BluetoothWorker:
                 break
 
             now = time.monotonic()
+            self.check_auto(now)
             if self.listening and self.last_data and now - self.last_data > 2.5:
                 self.last_data = 0.0
                 self.router.reset()
@@ -84,17 +112,67 @@ class BluetoothWorker:
         self.router.reset()
         self.emit("stopped", None)
 
+    def save_history(self):
+        try:
+            HISTORY.parent.mkdir(parents=True, exist_ok=True)
+            with NamedTemporaryFile("w", dir=HISTORY.parent, encoding="utf8",
+                                    delete=False) as f:
+                json.dump({"enabled": self.auto, "addresses": self.known}, f)
+            Path(f.name).replace(HISTORY)
+        except OSError:
+            self.emit("history_error", "设备记录保存失败，本次运行仍可使用。")
+
+    async def stop_search(self):
+        if self.search is not None:
+            self.search.cancel()
+            await asyncio.gather(self.search, return_exceptions=True)
+            self.search = None
+
+    def check_auto(self, now):
+        if not self.auto or not self.known or self.suspended or now < self.retry_at:
+            return
+        if self.job is not None and not self.job.done():
+            return
+        if self.search is None:
+            self.link("idle", f"等待已记住的手柄开机（{len(self.known)} 台）· 唤醒后自动连接")
+            self.search = asyncio.create_task(BleakScanner.find_device_by_filter(
+                lambda device, adv: device.address.upper() in self.known, timeout=30.0))
+            return
+        if not self.search.done():
+            return
+        task, self.search = self.search, None
+        try:
+            device = task.result()
+        except (Exception, asyncio.CancelledError):
+            self.link("idle", "蓝牙扫描暂不可用，5 秒后自动重试。")
+            self.retry_at = now + 5
+            return
+        if device is None or device.address.upper() not in self.known:
+            return
+        self.found[device.address] = device
+        self.emit("devices", [Device(device.address, device.name or "CF20", None, True)])
+        self.launch(self.connect(device))
+
     def dispatch(self, command: str, argument) -> None:
         busy = self.job is not None and not self.job.done()
-        if command == "scan" and not busy:
+        if command == "auto":
+            self.auto = bool(argument)
+            self.suspended = False
+            self.retry_at = 0
+            self.save_history()
+            if not busy:
+                self.link("idle", "请首次扫描并连接手柄。" if self.auto else "自动连接已关闭")
+        elif command == "scan" and not busy:
             self.launch(self.scan())
         elif command == "connect" and not busy:
             device = self.found.get(argument)
             if device is None:
                 self.link("idle", "请先重新扫描并选择手柄。")
             else:
+                self.suspended = False
                 self.launch(self.connect(device))
         elif command in ("disconnect", "close"):
+            self.suspended = True
             self.router.reset()
             self.listening = False
             self.token = None
@@ -140,6 +218,7 @@ class BluetoothWorker:
             matches = sum(item.recognized for item in devices)
             self.link("idle", f"找到 {matches} 个疑似 CF20。选中手柄后点连接。" if matches else
                       "没有匹配到 CF20 名称。唤醒后重扫，也可查看其他 BLE 设备。")
+            self.retry_at = time.monotonic() + (10 if devices else 1)
         except asyncio.CancelledError:
             self.link("idle", "已取消扫描")
             raise
@@ -152,6 +231,7 @@ class BluetoothWorker:
         loop = asyncio.get_running_loop()
         token, client = object(), None
         self.token = token
+        self.pending_address = device.address.upper()
         self.last_data = 0.0
         self.sample_time = 0.0
         self.sample_buttons = 0
@@ -175,7 +255,14 @@ class BluetoothWorker:
             )
             if not self.last_data:
                 self.link("connected", "蓝牙已连接，等待 CF20 数据")
-            await disconnected.wait()
+            while not disconnected.is_set():
+                # A stale WinRT connection may never report a disconnect after sleep.
+                try:
+                    await asyncio.wait_for(disconnected.wait(), timeout=12)
+                except TimeoutError:
+                    if self.auto and not self.last_data:
+                        result = "手柄暂时无数据，等待重新唤醒。"
+                        break
         except asyncio.CancelledError:
             result = "已断开"
             raise
@@ -195,6 +282,9 @@ class BluetoothWorker:
                     await asyncio.wait_for(client.disconnect(), timeout=4.0)
                 except (Exception, asyncio.CancelledError):
                     pass
+            self.retry_at = time.monotonic() + 1.5
+            if self.suspended and self.auto and self.known:
+                result = "已手动断开，重新勾选「自动连接」或重开程序可恢复。"
             self.link("idle", result)
 
     def packet(self, token, raw: bytearray) -> None:
@@ -206,6 +296,11 @@ class BluetoothWorker:
         now = time.monotonic()
         if not self.last_data:
             self.link("connected", "CF20 已连接，收到有效数据")
+        if self.pending_address:
+            address, self.pending_address = self.pending_address, None
+            if address not in self.known:
+                self.known.append(address)
+                self.save_history()
         self.last_data = now
         self.router.report(report, now)
         if report.buttons != self.sample_buttons or now - self.sample_time >= 0.12:

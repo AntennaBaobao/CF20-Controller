@@ -46,13 +46,14 @@ class ControllerWindow:
         self.closing = None
         self.mode = tk.StringVar(value=Mode.VIVE)
         self.show_all = tk.BooleanVar(value=False)
-        self.link_text = tk.StringVar(value="未连接")
+        self.auto_connect = tk.BooleanVar(value=self.worker.auto)
+        self.link_text = tk.StringVar(value="首次请扫描并连接手柄，之后可自动连接。" if not self.worker.known else "未连接")
         self.output_text = tk.StringVar(value="等待手柄数据")
         self.mode_hint = tk.StringVar(value=MODE_HINT[Mode.VIVE])
         self.sample_text = tk.StringVar(value="等待输入")
         self.driver_text = tk.StringVar()
 
-        self.root.title("CF20 控制器  v0.1.1")
+        self.root.title("CF20 控制器  v0.1.2")
         self.root.geometry("730x590")
         self.root.minsize(700, 560)
         self.root.configure(background="#edf2f8")
@@ -96,7 +97,13 @@ class ControllerWindow:
         connection = ttk.Frame(page, padding=(14, 11), style="Card.TFrame")
         connection.grid(row=1, column=0, sticky="ew", pady=(9, 9))
         connection.columnconfigure(0, weight=1)
-        ttk.Label(connection, text="蓝牙手柄", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        heading = ttk.Frame(connection, style="Card.TFrame")
+        heading.grid(row=0, column=0, sticky="w")
+        ttk.Label(heading, text="蓝牙手柄", style="Section.TLabel").pack(side="left")
+        self.auto_connect_box = ttk.Checkbutton(
+            heading, text="自动连接", variable=self.auto_connect,
+            command=lambda: self.worker.send("auto", self.auto_connect.get()))
+        self.auto_connect_box.pack(side="left", padx=(16, 0))
         ttk.Checkbutton(connection, text="显示其他 BLE 设备", variable=self.show_all,
                         command=self.refresh_devices).grid(row=0, column=1, columnspan=3, sticky="e")
         self.device_choice = ttk.Combobox(connection, state="readonly", width=35)
@@ -176,7 +183,9 @@ class ControllerWindow:
         old = self.selection[old_index].address if 0 <= old_index < len(self.selection) else None
         self.selection = [item for item in self.devices if item.recognized or self.show_all.get()]
         self.device_choice.configure(values=[
-            f"{item.name}    {item.address}    {item.rssi} dBm" for item in self.selection
+            f"{item.name}    {item.address}    " + (
+                f"{item.rssi} dBm" if item.rssi is not None else "自动连接")
+            for item in self.selection
         ])
         if self.selection:
             index = next((i for i, item in enumerate(self.selection) if item.address == old), 0)
@@ -278,6 +287,8 @@ class ControllerWindow:
                 self.link_state, status = value
                 self.link_text.set(status)
                 self.update_controls()
+            elif key == "history_error":
+                self.link_text.set(value)
             elif key == "output":
                 self.output_text.set(value)
             elif key == "devices":
@@ -320,6 +331,7 @@ def check_bundle(log: Path, ui: bool) -> None:
         app.update_driver(View(True, True, RuntimeStatus(1, True, 1), "已登记 · SteamVR 已加载 CF20 驱动"))
         app.sample_text.set("按键  无    触摸  无    姿态  有效\n最近按下  扳机 → 扳机（点选）")
         window.update_idletasks()
+        assert app.auto_connect_box.winfo_ismapped()
         assert app.repair_auto.get()
         assert app.repair_button.cget("text") == "修复并重启 SteamVR"
         assert app.repair_button.winfo_rootx() + app.repair_button.winfo_width() <= window.winfo_rootx() + window.winfo_width()
@@ -335,6 +347,7 @@ def check_bundle(log: Path, ui: bool) -> None:
         "vigem_client": "loaded",
         "steamvr_driver": "present",
         "driver_repair": "0.1.1",
+        "auto_connect": "0.1.2",
         "ui": "rendered" if ui else "skipped",
         "settings_panel": "rendered" if ui else "skipped",
     }, ensure_ascii=False, indent=2), encoding="utf-8")
