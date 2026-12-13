@@ -110,7 +110,7 @@ class ViveOutput:
                 self.ack_time, self.ack_flags = now, flags
 
         if now - self.ack_time > 1.3:
-            label = "等待 Vive 驱动回应。请确认已登记驱动，并已重启 SteamVR。"
+            label = "等待 Vive 驱动回应，请查看下方驱动状态。"
         elif self.ack_flags & ACK_TRACKING:
             label = "Vive 驱动已接收 · 控制器姿态有效"
         elif self.ack_flags & ACK_DEVICE:

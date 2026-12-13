@@ -3,7 +3,6 @@ from pathlib import Path
 import json
 from queue import Empty, SimpleQueue
 import sys
-from threading import Thread
 import time
 import tkinter as tk
 from tkinter import ttk
@@ -12,7 +11,9 @@ import webbrowser
 from cf20.ble import BluetoothWorker
 from cf20.settings import ACTIONS, MODE_NAMES, PHYSICAL_BUTTONS, Mode, read_profiles, save_profiles
 from cf20.settings_ui import SettingsWindow
-from cf20.paths import DRIVER, ROOT, VIGEM_RELEASE, driver_ready, driver_registered, register_driver
+from cf20.paths import DRIVER, ROOT, VIGEM_RELEASE, driver_ready
+from cf20.driver_watch import DriverWatch, View
+from cf20.steamvr import RuntimeStatus
 from cf20.winmouse import Input
 
 
@@ -39,7 +40,9 @@ class ControllerWindow:
         self.selection = []
         self.link_state = "idle"
         self.paused = False
-        self.driver_busy = False
+        self.driver_watch = DriverWatch(self.events)
+        self.driver_view = None
+        self.repair_auto = tk.BooleanVar(value=False)
         self.closing = None
         self.mode = tk.StringVar(value=Mode.VIVE)
         self.show_all = tk.BooleanVar(value=False)
@@ -49,16 +52,16 @@ class ControllerWindow:
         self.sample_text = tk.StringVar(value="等待输入")
         self.driver_text = tk.StringVar()
 
-        self.root.title("CF20 控制器")
-        self.root.geometry("706x477")
-        self.root.minsize(660, 455)
+        self.root.title("CF20 控制器  v0.1.1")
+        self.root.geometry("730x590")
+        self.root.minsize(700, 560)
         self.root.configure(background="#edf2f8")
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.root.option_add("*Font", ("Microsoft YaHei UI", 10))
         self.build()
-        self.update_driver()
         self.update_controls()
         if start_worker:
+            self.driver_watch.start()
             self.worker.start()
             self.root.after(50, self.poll)
 
@@ -137,12 +140,29 @@ class ControllerWindow:
         self.pause_button = ttk.Button(actions, text="暂停输出", command=self.pause)
         self.pause_button.pack(side="left", padx=(0, 5))
         ttk.Button(actions, text="设置", command=self.open_settings).pack(side="left", padx=(0, 5))
-        self.driver_button = ttk.Button(actions, command=self.change_driver)
-        self.driver_button.pack(side="left", padx=(0, 5))
         ttk.Button(actions, text="获取 Xbox 驱动", command=lambda: webbrowser.open(VIGEM_RELEASE)).pack(side="right")
-        ttk.Label(page, textvariable=self.driver_text, wraplength=615).grid(
-            row=4, column=0, sticky="w", pady=(5, 0),
+        drive = ttk.Frame(page, padding=(14, 10), style="Card.TFrame")
+        drive.grid(row=4, column=0, sticky="ew", pady=(9, 0))
+        drive.columnconfigure(0, weight=1)
+        ttk.Label(drive, text="Vive 驱动", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        self.auto_box = ttk.Checkbutton(
+            drive, text="自动修复登记", variable=self.repair_auto, state="disabled",
+            command=lambda: self.driver_action("on" if self.repair_auto.get() else "off"),
         )
+        self.auto_box.grid(row=0, column=1, sticky="e", padx=(0, 12))
+        self.driver_button = ttk.Button(drive, text="登记驱动", state="disabled", command=self.change_driver)
+        self.driver_button.grid(row=0, column=2, sticky="e", padx=(0, 6))
+        self.repair_button = ttk.Button(drive, text="修复并启动 SteamVR", style="Accent.TButton",
+                                        state="disabled", command=lambda: self.driver_action("repair"))
+        self.repair_button.grid(row=0, column=3, sticky="e")
+        self.driver_text.set("正在检查 SteamVR…")
+        ttk.Label(drive, textvariable=self.driver_text, style="Muted.TLabel", wraplength=625).grid(
+            row=1, column=0, columnspan=4, sticky="w", pady=(6, 0),
+        )
+        self.root.update_idletasks()
+        width, height = max(730, page.winfo_reqwidth()), max(565, page.winfo_reqheight() + 27)
+        self.root.geometry(f"{width}x{height}")
+        self.root.minsize(width, height)
 
     def connect(self) -> None:
         index = self.device_choice.current()
@@ -201,34 +221,29 @@ class ControllerWindow:
         self.disconnect_button.configure(state="normal" if self.link_state in ("connecting", "connected", "scanning") else "disabled")
         self.center_button.configure(state="normal" if active and not self.paused and self.mode.get() != Mode.XBOX else "disabled")
 
-    def update_driver(self) -> None:
-        registered = driver_registered()
+    def update_driver(self, view: View) -> None:
+        self.driver_view = view
+        self.repair_auto.set(view.automatic)
+        ready = view.registered is not None and not view.busy
+        self.auto_box.configure(state="normal" if ready else "disabled")
         self.driver_button.configure(
-            text="移除 Vive 登记" if registered else "登记 Vive 驱动",
-            state="disabled" if self.driver_busy or (not registered and not driver_ready()) else "normal",
+            text="移除登记" if view.registered else "登记驱动",
+            state="normal" if ready and (view.registered or not view.blocked) else "disabled",
         )
-        if not driver_ready():
-            self.driver_text.set("没有找到随程序提供的 Vive 驱动 DLL。")
-        elif registered:
-            self.driver_text.set("Vive 驱动已登记")
-        else:
-            self.driver_text.set("首次使用 Vive 模式时，登记驱动后重启 SteamVR。")
+        self.repair_button.configure(
+            text="修复并重启 SteamVR" if view.live.server else "修复并启动 SteamVR",
+            state="normal" if ready and not view.blocked else "disabled",
+        )
+        self.driver_text.set(view.text)
 
     def change_driver(self) -> None:
-        if self.driver_busy:
-            return
-        self.driver_busy = True
-        remove = driver_registered()
-        self.update_driver()
+        # Bind the command to what the user saw. The file can change between two clicks.
+        self.driver_action("remove" if self.driver_view.registered else "add")
 
-        def run():
-            try:
-                result = register_driver(remove)
-            except Exception as error:
-                result = f"驱动登记操作失败。{error}"
-            self.events.put(("driver", result))
-
-        Thread(target=run, name="SteamVR driver registration", daemon=True).start()
+    def driver_action(self, action: str) -> None:
+        for button in (self.driver_button, self.repair_button, self.auto_box):
+            button.configure(state="disabled")
+        self.driver_watch.send(action)
 
     def update_sample(self, report) -> None:
         self.last_report = report
@@ -271,9 +286,7 @@ class ControllerWindow:
             elif key == "sample":
                 self.update_sample(value)
             elif key == "driver":
-                self.driver_busy = False
-                self.update_driver()
-                self.driver_text.set(value)
+                self.update_driver(value)
             elif key == "stopped":
                 self.root.destroy()
                 return
@@ -289,6 +302,7 @@ class ControllerWindow:
         if not self.closing:
             self.link_text.set("正在释放控制器输出")
             self.closing = time.monotonic() + 5.5
+            self.driver_watch.send("stop")
             self.worker.send("close")
 
 
@@ -303,6 +317,13 @@ def check_bundle(log: Path, ui: bool) -> None:
     if ui:
         window = tk.Tk()
         app = ControllerWindow(window, start_worker=False)
+        app.update_driver(View(True, True, RuntimeStatus(1, True, 1), "已登记 · SteamVR 已加载 CF20 驱动"))
+        app.sample_text.set("按键  无    触摸  无    姿态  有效\n最近按下  扳机 → 扳机（点选）")
+        window.update_idletasks()
+        assert app.repair_auto.get()
+        assert app.repair_button.cget("text") == "修复并重启 SteamVR"
+        assert app.repair_button.winfo_rootx() + app.repair_button.winfo_width() <= window.winfo_rootx() + window.winfo_width()
+        assert app.repair_button.winfo_rooty() + app.repair_button.winfo_height() < window.winfo_rooty() + window.winfo_height()
         app.open_settings()
         window.update_idletasks()
         assert len(app.settings_window.fields) == 6
@@ -313,6 +334,7 @@ def check_bundle(log: Path, ui: bool) -> None:
         "bluetooth": [BleakClientWinRT.__name__, BleakScannerWinRT.__name__],
         "vigem_client": "loaded",
         "steamvr_driver": "present",
+        "driver_repair": "0.1.1",
         "ui": "rendered" if ui else "skipped",
         "settings_panel": "rendered" if ui else "skipped",
     }, ensure_ascii=False, indent=2), encoding="utf-8")
